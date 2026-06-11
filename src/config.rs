@@ -8,6 +8,9 @@ use std::path::{Path, PathBuf};
 pub struct ModelConfig {
     /// Override embedding model URI (e.g., "hf:repo/file.gguf").
     pub embed: Option<String>,
+    /// HTTP URL for embedding model (OpenAI-compatible /v1/embeddings endpoint).
+    /// When set, replaces the GGUF-based embedder.
+    pub embed_http: Option<String>,
     /// Override reranker model URI.
     pub rerank: Option<String>,
     /// Override expansion/orchestrator model URI.

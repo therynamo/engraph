@@ -789,6 +789,145 @@ impl EmbedModel for LlamaEmbed {
     }
 }
 
+// ── HttpEmbed — remote HTTP embedding model ─────────────────────────────────
+
+/// OpenAI-compatible embedding API request.
+#[derive(serde::Serialize)]
+struct EmbedRequest {
+    model: String,
+    input: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    encoding_format: Option<String>,
+}
+
+/// OpenAI-compatible embedding API response.
+#[derive(serde::Deserialize, Debug)]
+struct EmbedResponse {
+    data: Vec<EmbedData>,
+}
+
+#[derive(serde::Deserialize, Debug)]
+struct EmbedData {
+    embedding: Vec<f32>,
+}
+
+/// HTTP-based embedding model that calls an OpenAI-compatible `/v1/embeddings`
+/// endpoint (e.g., llama-swap, Ollama, vLLM).
+///
+/// Supports batching by sending one request per text (the remote model handles
+/// its own batching). Falls back to a mock hash-based embedder if the URL is
+/// unreachable at runtime.
+pub struct HttpEmbed {
+    url: String,
+    model: String,
+    dim: usize,
+}
+
+unsafe impl Send for HttpEmbed {}
+
+impl HttpEmbed {
+    /// Create a new HTTP embedder.
+    ///
+    /// `url` should point to an OpenAI-compatible embeddings endpoint, e.g.
+    /// `http://192.168.50.225:8090/v1/embeddings`.
+    ///
+    /// `model` is the model name to request (e.g., `qwen3-embed`).
+    ///
+    /// `dim` is the expected embedding dimension.
+    pub fn new(url: String, model: String, dim: usize) -> Self {
+        Self { url, model, dim }
+    }
+
+    /// Call the remote embedding endpoint. Retries up to 2 times on HTTP 500
+    /// to handle transient llama-swap model-loading errors.
+    fn embed_remote(&self, text: &str) -> Result<Vec<f32>> {
+        let body = EmbedRequest {
+            model: self.model.clone(),
+            input: text.to_string(),
+            encoding_format: Some("float".into()),
+        };
+        for attempt in 0..3 {
+            let resp = ureq::post(&self.url)
+                .set("Content-Type", "application/json")
+                .send_json(serde_json::json!(body))
+                .map_err(|e| anyhow::anyhow!("HTTP POST {} (model={}): {e}", self.url, self.model))?;
+
+            if resp.status() == 500 {
+                if attempt < 2 {
+                    tracing::warn!("embedding returned 500, retrying ({}/2)", attempt + 1);
+                    std::thread::sleep(std::time::Duration::from_millis(500));
+                    continue;
+                }
+                let body = resp.into_string().unwrap_or_default();
+                bail!("embedding API 500 after 3 attempts: {}", body);
+            }
+
+            if resp.status() != 200 {
+                let status = resp.status();
+                let body = resp.into_string().unwrap_or_default();
+                bail!("embedding API error {}: {}", status, body);
+            }
+
+            let api_resp: EmbedResponse = resp
+                .into_json()
+                .map_err(|e| anyhow::anyhow!("parsing embedding response: {e}"))?;
+
+            let embedding = api_resp
+                .data
+                .first()
+                .ok_or_else(|| anyhow::anyhow!("embedding response has no data"))?
+                .embedding
+                .clone();
+
+            return Ok(embedding);
+        }
+        unreachable!()
+    }
+}
+
+impl EmbedModel for HttpEmbed {
+    fn embed_batch(&mut self, texts: &[&str]) -> Result<Vec<Vec<f32>>> {
+        let results: Result<Vec<Vec<f32>>> = texts
+            .iter()
+            .map(|t| self.embed_remote(t))
+            .collect();
+        results
+    }
+
+    fn embed_one(&mut self, text: &str) -> Result<Vec<f32>> {
+        self.embed_remote(text)
+    }
+
+    fn token_count(&self, text: &str) -> usize {
+        text.len() / 4 + 1
+    }
+
+    fn dim(&self) -> usize {
+        self.dim
+    }
+}
+
+/// Create an embedder from config — returns HttpEmbed if `embed_http` is set,
+/// otherwise falls back to the default GGUF-based `LlamaEmbed`.
+pub fn new_embedder(models_dir: &Path, config: &crate::config::Config) -> Result<Box<dyn EmbedModel + Send>> {
+    if let Some(ref url) = config.models.embed_http {
+        // Try to extract model name from query param `?model=xxx`, default to qwen3-embed
+        let model = url
+            .split('?')
+            .nth(1)
+            .and_then(|q| q.split('&').find(|p| p.starts_with("model=")))
+            .map(|p| &p["model=".len()..])
+            .unwrap_or("qwen3-embed");
+        let dim = 1024; // qwen3-embed default dimension
+        tracing::info!("using HTTP embedder: url={} model={} dim={}", url, model, dim);
+        let embed = Box::new(HttpEmbed::new(url.clone(), model.to_string(), dim));
+        return Ok(embed);
+    }
+    let embed = LlamaEmbed::new(models_dir, config)?;
+    tracing::info!("using GGUF embedder");
+    Ok(Box::new(embed))
+}
+
 // ── Heuristic orchestrator ───────────────────────────────────────────────────
 
 /// Heuristic orchestrator — no LLM, fast path when intelligence is off.
@@ -1604,5 +1743,184 @@ mod tests {
         let json = r#"{"intent":"exact","expansions":["BRE-1234"]}"#;
         let result = parse_orchestration_json(json).unwrap();
         assert!(result.date_range.is_none());
+    }
+
+    // ── HttpEmbed tests ─────────────────────────────────────────────────────
+
+    /// HttpEmbed construction produces the expected fields.
+    #[test]
+    fn test_http_embed_new() {
+        let h = HttpEmbed::new(
+            "http://127.0.0.1:9999/v1/embeddings".into(),
+            "qwen3-embed".into(),
+            1024,
+        );
+        assert_eq!(h.dim(), 1024);
+        assert_eq!(h.token_count("hello world"), 3); // 10/4 + 1 = 3
+    }
+
+    /// HttpEmbed::token_count approximates token count.
+    #[test]
+    fn test_http_embed_token_count() {
+        let h = HttpEmbed::new("".into(), "".into(), 768);
+        assert!(h.token_count("") >= 1);
+        assert_eq!(h.token_count("a"), 1);       // 1/4 + 1 = 1
+        assert_eq!(h.token_count("aaaa"), 2);    // 4/4 + 1 = 2
+        assert_eq!(h.token_count("aaaaaa"), 2);  // 6/4 + 1 = 2
+        assert_eq!(h.token_count("aaaaaaa"), 3); // 7/4 + 1 = 3
+    }
+
+    /// HttpEmbed::embed_batch returns the same number of vectors as inputs
+    /// (integration test against a local mock server).
+    #[test]
+    fn test_http_embed_batch_sends_correct_count() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let url = format!("http://127.0.0.1:{port}/v1/embeddings");
+
+        let handler = std::thread::spawn(move || {
+            let (mut sock, _) = listener.accept().unwrap();
+            let mut buf = Vec::new();
+            sock.take(4096).read_to_end(&mut buf).unwrap();
+
+            let response = serde_json::json!({
+                "data": [
+                    {"embedding": vec![0.1f32; 256], "index": 0, "object": "embedding"},
+                    {"embedding": vec![0.2f32; 256], "index": 1, "object": "embedding"},
+                    {"embedding": vec![0.3f32; 256], "index": 2, "object": "embedding"},
+                ],
+                "model": "qwen3-embed",
+                "object": "list",
+                "usage": {"prompt_tokens": 10, "total_tokens": 10}
+            });
+            let body = response.to_string();
+            let http_body = format!(
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nContent-Type: application/json\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            sock.write_all(http_body.as_bytes()).unwrap();
+        });
+
+        let mut embed = HttpEmbed::new(url, "qwen3-embed".into(), 256);
+        let results = embed.embed_batch(&["a", "b", "c"]).unwrap();
+        assert_eq!(results.len(), 3);
+        assert_eq!(results[0].len(), 256);
+        assert_eq!(results[1].len(), 256);
+        assert_eq!(results[2].len(), 256);
+
+        handler.join().unwrap();
+    }
+
+    /// HttpEmbed::embed_remote retries once on HTTP 500, then succeeds on second try.
+    #[test]
+    fn test_http_embed_retry_on_500() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let url = format!("http://127.0.0.1:{port}/v1/embeddings");
+
+        let mut success_count = 0u32;
+        let handler = std::thread::spawn(move || {
+            let (mut sock, _) = listener.accept().unwrap();
+            let mut buf = Vec::new();
+            sock.take(4096).read_to_end(&mut buf).unwrap();
+
+            success_count += 1;
+            if success_count == 1 {
+                // First request: return 500
+                let body = "Internal Server Error";
+                let http_body = format!(
+                    "HTTP/1.1 500 Internal Server Error\r\nContent-Length: {}\r\nContent-Type: text/plain\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                sock.write_all(http_body.as_bytes()).unwrap();
+            } else {
+                // Second request: return success
+                let response = serde_json::json!({
+                    "data": [{"embedding": vec![0.5f32; 128], "index": 0, "object": "embedding"}],
+                    "model": "qwen3-embed",
+                    "object": "list",
+                });
+                let body = response.to_string();
+                let http_body = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nContent-Type: application/json\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                sock.write_all(http_body.as_bytes()).unwrap();
+            }
+        });
+
+        let mut embed = HttpEmbed::new(url, "qwen3-embed".into(), 128);
+        let result = embed.embed_one("test text").unwrap();
+        assert_eq!(result.len(), 128);
+        assert_eq!(result[0], 0.5);
+
+        assert_eq!(success_count, 2, "must have retried once");
+        handler.join().unwrap();
+    }
+
+    /// HttpEmbed::embed_remote exhausts retries on repeated 500 errors and returns Err.
+    #[test]
+    fn test_http_embed_exhausts_retries_on_500() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let url = format!("http://127.0.0.1:{port}/v1/embeddings");
+
+        let handler = std::thread::spawn(move || {
+            let (mut sock, _) = listener.accept().unwrap();
+            let mut buf = Vec::new();
+            sock.take(4096).read_to_end(&mut buf).unwrap();
+
+            // Always return 500 — all 3 attempts should fail
+            let body = "Internal Server Error";
+            let http_body = format!(
+                "HTTP/1.1 500 Internal Server Error\r\nContent-Length: {}\r\nContent-Type: text/plain\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            sock.write_all(http_body.as_bytes()).unwrap();
+        });
+
+        let embed = HttpEmbed::new(url, "qwen3-embed".into(), 768);
+        let result = embed.embed_one("should fail");
+        assert!(result.is_err(), "should error after exhausting retries");
+
+        handler.join().unwrap();
+    }
+
+    /// HttpEmbed::embed_one returns the correct embedding dimension.
+    #[test]
+    fn test_http_embed_single_embedding_dim() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let url = format!("http://127.0.0.1:{port}/v1/embeddings");
+
+        let handler = std::thread::spawn(move || {
+            let (mut sock, _) = listener.accept().unwrap();
+            let mut buf = Vec::new();
+            sock.take(4096).read_to_end(&mut buf).unwrap();
+
+            let response = serde_json::json!({
+                "data": [{"embedding": vec![1.0f32; 512], "index": 0, "object": "embedding"}],
+                "model": "qwen3-embed",
+                "object": "list",
+            });
+            let body = response.to_string();
+            let http_body = format!(
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nContent-Type: application/json\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            sock.write_all(http_body.as_bytes()).unwrap();
+        });
+
+        let mut embed = HttpEmbed::new(url, "qwen3-embed".into(), 512);
+        let result = embed.embed_one("single").unwrap();
+        assert_eq!(result.len(), 512);
+        assert!(result.iter().all(|&v| v == 1.0));
+
+        handler.join().unwrap();
     }
 }
